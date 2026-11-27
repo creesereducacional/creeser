@@ -1,3 +1,18 @@
+/**
+ * pages/api/admin-financeiro/dashboard.js
+ *
+ * API do Dashboard Financeiro — ETAPA 02
+ * Suporte a filtro mensal (mes/ano) e período personalizado (dataInicial/dataFinal).
+ * Timezone: America/Belem (UTC-3, sem DST).
+ *
+ * Resposta organizada em 3 blocos:
+ *   - periodo:      Movimentação do período selecionado (receitaPrevista, recebida, aVencer, emAtraso)
+ *   - inadimplencia: Acumulado histórico total (sem filtro de período)
+ *   - documentos:   Carnês e ordens (global)
+ *
+ * Preserva: FinanceEngine, EFI, webhooks, carnês, ordens, conciliações, isolamento institucional.
+ */
+
 import { createClient } from '@supabase/supabase-js';
 import {
   applyInstituicaoFilter,
@@ -8,18 +23,73 @@ import {
   resolveContextoUsuario,
 } from '../../../lib/auth-server';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const supabase = createClient(supabaseUrl, supabaseKey);
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL,
+  process.env.SUPABASE_SERVICE_ROLE_KEY
+);
 
-const withLowercaseKeys = (obj) => {
-  if (!obj || typeof obj !== 'object') return obj;
-  const lowered = {};
-  Object.entries(obj).forEach(([key, value]) => {
-    lowered[key.toLowerCase()] = value;
-  });
-  return { ...obj, ...lowered };
-};
+// ── Helpers de data ────────────────────────────────────────────────────────────
+
+/** Retorna 'YYYY-MM-DD' de hoje no fuso America/Belem. */
+function getHojeBRT() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Belem' }).format(new Date());
+}
+
+/** Número de dias do mês (ano/mes 1-indexed). */
+function ultimoDiaMes(ano, mes) {
+  return new Date(ano, mes, 0).getDate();
+}
+
+/**
+ * Parseia os parâmetros de período da query string.
+ * Retorna { erro } se inválido, ou { tipo, periodoInicio, periodoFim, mes?, ano? }.
+ */
+function parsarParametrosPeriodo(query) {
+  const { mes, ano, dataInicial, dataFinal } = query;
+  const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  // Modo período personalizado
+  if (dataInicial || dataFinal) {
+    if (!ISO_RE.test(dataInicial) || !ISO_RE.test(dataFinal)) {
+      return { erro: 'dataInicial e dataFinal devem estar no formato YYYY-MM-DD' };
+    }
+    if (dataFinal < dataInicial) {
+      return { erro: 'dataFinal deve ser maior ou igual a dataInicial' };
+    }
+    return { tipo: 'personalizado', periodoInicio: dataInicial, periodoFim: dataFinal };
+  }
+
+  // Modo mensal (default: mês atual em BRT)
+  const hoje    = new Date(getHojeBRT() + 'T12:00:00');
+  const m = Number(mes) || (hoje.getMonth() + 1);
+  const a = Number(ano) || hoje.getFullYear();
+
+  if (m < 1 || m > 12 || a < 2000 || a > 2100) {
+    return { erro: 'Mês ou ano inválido' };
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    tipo: 'mensal',
+    mes: m,
+    ano: a,
+    periodoInicio: `${a}-${pad(m)}-01`,
+    periodoFim:    `${a}-${pad(m)}-${pad(ultimoDiaMes(a, m))}`,
+  };
+}
+
+/**
+ * Classifica o período como 'atual' | 'anterior' | 'futuro' | 'personalizado'.
+ */
+function getTipoPeriodo({ tipo, mes, ano, hojeStr }) {
+  if (tipo === 'personalizado') return 'personalizado';
+  const mesAtualStr   = hojeStr.slice(0, 7);
+  const periodoMesStr = `${ano}-${String(mes).padStart(2, '0')}`;
+  if (periodoMesStr === mesAtualStr) return 'atual';
+  return periodoMesStr < mesAtualStr ? 'anterior' : 'futuro';
+}
+
+// ── Handler principal ──────────────────────────────────────────────────────────
 
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
@@ -27,109 +97,144 @@ export default async function handler(req, res) {
   }
 
   try {
+    // ── Autenticação e perfil ──────────────────────────────────────────────
     const authUser = requireAuth(req, res);
     if (!authUser) return;
-    if (!requirePerfil(authUser, res, ['grupo_admin', 'instituicao_admin', 'financeiro', 'admin'])) {
-      return;
-    }
+    if (!requirePerfil(authUser, res, ['grupo_admin', 'instituicao_admin', 'financeiro', 'admin'])) return;
 
     const isGroupAdmin = hasPerfil(authUser, ['grupo_admin']);
 
-    // ── FASE 6.2.5: Resolver contexto de escopo (Instituição × Unidade) ──────────
+    // ── Contexto de escopo (Instituição × Unidade) ─────────────────────────
     const ctx = await resolveContextoUsuario(req, authUser);
-
     if (ctx.queryError) {
-      console.error('[admin-financeiro/dashboard] Falha ao resolver contexto de escopo:', ctx.queryError);
+      console.error('[dashboard] Falha ao resolver contexto:', ctx.queryError);
       return res.status(503).json({
-        message: 'Serviço temporariamente indisponível para resolução de contexto do usuário',
+        message: 'Serviço indisponível para resolução de contexto',
         error: ctx.queryError.message,
       });
     }
 
-    const instituicaoId = ctx.instituicaoId || (ctx.legacyFallback ? resolveInstituicaoId(req, authUser, { allowAll: isGroupAdmin }) : null);
+    const instituicaoId = ctx.instituicaoId ||
+      (ctx.legacyFallback ? resolveInstituicaoId(req, authUser, { allowAll: isGroupAdmin }) : null);
 
     if (!isGroupAdmin && !instituicaoId) {
-      return res.status(403).json({ message: 'Instituicao nao definida para o usuario atual' });
+      return res.status(403).json({ message: 'Instituição não definida para o usuário atual' });
     }
-    // ────────────────────────────────────────────────────────────────────────────
 
-    // 1. Buscar todas as parcelas da instituição (tabela base de métricas de recebimento e pendência)
-    let parcelasQuery = supabase
-      .from('financeiro_parcelas')
-      .select('id, aluno_id, ordem_pagamento_id, valor, status, data_vencimento');
-
-    if (!isGroupAdmin) {
-      parcelasQuery = applyInstituicaoFilter(parcelasQuery, instituicaoId);
-    }
-    const { data: todasParcelas, error: parcelasErr } = await parcelasQuery;
-    if (parcelasErr) throw parcelasErr;
-
-    // 2. Buscar ordens de pagamento da instituição (ordem_simples e carne)
-    let ordensQuery = supabase
-      .from('financeiro_ordens_pagamento')
-      .select('id, aluno_id, tipo, status, valor_total');
-
-    if (!isGroupAdmin) {
-      ordensQuery = applyInstituicaoFilter(ordensQuery, instituicaoId);
-    }
-    const { data: todasOrdens, error: ordensErr } = await ordensQuery;
-    if (ordensErr) throw ordensErr;
-
-    // 3. Mapear unidade por aluno para usuários de Filial
     const unidadesPermitidasSet = ctx.unidadesPermitidas
       ? new Set(ctx.unidadesPermitidas.map(String))
       : null;
 
-    let alunoUnidadeMap = new Map();
-    let alunoDadosMap = new Map();
+    // ── Período ───────────────────────────────────────────────────────────
+    const periodo = parsarParametrosPeriodo(req.query);
+    if (periodo.erro) {
+      return res.status(400).json({ message: periodo.erro });
+    }
 
-    // Coletar todos os aluno_ids presentes nas parcelas e ordens carregadas
-    const todosAlunoIds = Array.from(
-      new Set([
-        ...(todasParcelas || []).map(p => p.aluno_id),
-        ...(todasOrdens || []).map(o => o.aluno_id),
-      ].filter(Boolean))
-    );
+    const { periodoInicio, periodoFim } = periodo;
+    const hojeStr    = getHojeBRT();
+    const tipoPeriodo = getTipoPeriodo({ ...periodo, hojeStr });
+
+    // ── FASE 1: 5 queries em paralelo ──────────────────────────────────────
+
+    // 1a. Parcelas do período por data_vencimento (prevista, aVencer, emAtraso)
+    let qParcelasDoMes = supabase
+      .from('financeiro_parcelas')
+      .select('id, aluno_id, ordem_pagamento_id, valor, valor_final, status, data_vencimento')
+      .gte('data_vencimento', periodoInicio)
+      .lte('data_vencimento', periodoFim)
+      .neq('status', 'cancelado');
+    if (!isGroupAdmin) qParcelasDoMes = applyInstituicaoFilter(qParcelasDoMes, instituicaoId);
+
+    // 1b. Pagamentos efetivos no período por data_pagamento (recebida)
+    let qPagamentosDoMes = supabase
+      .from('financeiro_parcelas')
+      .select('id, aluno_id, valor_pago, valor, valor_final, data_pagamento')
+      .eq('status', 'pago')
+      .gte('data_pagamento', periodoInicio)
+      .lte('data_pagamento', periodoFim);
+    if (!isGroupAdmin) qPagamentosDoMes = applyInstituicaoFilter(qPagamentosDoMes, instituicaoId);
+
+    // 1c. Inadimplência acumulada global (sem filtro de período)
+    let qInadimplencia = supabase
+      .from('financeiro_parcelas')
+      .select('id, aluno_id, valor, status, data_vencimento')
+      .in('status', ['pendente', 'vencido'])
+      .lt('data_vencimento', hojeStr)
+      .not('data_vencimento', 'is', null);
+    if (!isGroupAdmin) qInadimplencia = applyInstituicaoFilter(qInadimplencia, instituicaoId);
+
+    // 1d. Ordens de pagamento (global — Bloco 3)
+    let qOrdens = supabase
+      .from('financeiro_ordens_pagamento')
+      .select('id, aluno_id, tipo, status, valor_total');
+    if (!isGroupAdmin) qOrdens = applyInstituicaoFilter(qOrdens, instituicaoId);
+
+    // 1e. Total de alunos ativos (COUNT sem fetch)
+    let qAlunosAtivos = supabase
+      .from('alunos')
+      .select('id', { count: 'exact', head: true })
+      .eq('statusmatricula', 'ATIVO');
+    if (!isGroupAdmin && instituicaoId) {
+      qAlunosAtivos = qAlunosAtivos.eq('instituicao_id', instituicaoId);
+    }
+
+    const [
+      { data: parcelasDoMesRaw,   error: errPeriodo },
+      { data: pagamentosDoMesRaw, error: errPagamentos },
+      { data: inadimplenciaRaw,   error: errInadimplencia },
+      { data: ordensRaw,          error: errOrdens },
+      { count: countAlunosAtivos, error: errAtivos },
+    ] = await Promise.all([
+      qParcelasDoMes,
+      qPagamentosDoMes,
+      qInadimplencia,
+      qOrdens,
+      qAlunosAtivos,
+    ]);
+
+    if (errPeriodo)      throw errPeriodo;
+    if (errPagamentos)   throw errPagamentos;
+    if (errInadimplencia) throw errInadimplencia;
+    if (errOrdens)       throw errOrdens;
+    // errAtivos é não-crítico — continua sem alunos ativos se falhar
+
+    const totalAlunosAtivos = errAtivos ? 0 : (countAlunosAtivos ?? 0);
+
+    // ── FASE 2: Dados de alunos (nome, matrícula, unidade) ────────────────
+
+    const todosAlunoIds = Array.from(new Set([
+      ...(parcelasDoMesRaw   || []).map((p) => p.aluno_id),
+      ...(pagamentosDoMesRaw || []).map((p) => p.aluno_id),
+      ...(inadimplenciaRaw   || []).map((p) => p.aluno_id),
+      ...(ordensRaw          || []).map((o) => o.aluno_id),
+    ].filter(Boolean)));
+
+    const alunoMap       = new Map();
+    const alunoUnidadeMap = new Map();
 
     if (todosAlunoIds.length > 0) {
-      // Buscar dados cadastrais dos alunos envolvidos
       const { data: alunosData } = await supabase
         .from('alunos')
-        .select(`
-          id,
-          nome,
-          matricula,
-          turmaid,
-          cursos(nome),
-          turmas(id, nome, unidadeid)
-        `)
+        .select('id, nome, matricula, turmaid, cursos(nome), turmas(id, nome, unidadeid)')
         .in('id', todosAlunoIds);
 
       if (alunosData) {
-        alunosData.forEach(a => alunoDadosMap.set(a.id, a));
+        alunosData.forEach((a) => alunoMap.set(a.id, a));
       }
 
-      // Se for usuário de filial, buscar matrículas para mapear unidade precisa
+      // Mapeamento de unidade via matrículas (apenas para usuários de filial)
       if (unidadesPermitidasSet) {
         const { data: matriculasData } = await supabase
           .from('matriculas')
-          .select(`
-            id,
-            aluno_id,
-            turma_id,
-            is_principal,
-            turmas(id, unidadeid)
-          `)
+          .select('aluno_id, is_principal, turmas(id, unidadeid)')
           .in('aluno_id', todosAlunoIds);
 
         if (matriculasData) {
-          const matsSorted = [...matriculasData].sort((a, b) => {
-            if (a.is_principal && !b.is_principal) return -1;
-            if (!a.is_principal && b.is_principal) return 1;
-            return 0;
-          });
-
-          for (const m of matsSorted) {
+          const sorted = [...matriculasData].sort((a, b) =>
+            a.is_principal === b.is_principal ? 0 : a.is_principal ? -1 : 1
+          );
+          for (const m of sorted) {
             if (!alunoUnidadeMap.has(m.aluno_id)) {
               const uid = m.turmas?.unidadeid != null ? String(m.turmas.unidadeid) : null;
               if (uid) alunoUnidadeMap.set(m.aluno_id, uid);
@@ -139,103 +244,118 @@ export default async function handler(req, res) {
       }
     }
 
-    // Função de verificação de pertinência ao escopo de filial
-    const alunoPertenceAoEscopo = (alunoId) => {
-      if (!unidadesPermitidasSet) return true; // Matriz ou Grupo Admin
-      if (!alunoId) return true; // Preserva registros legados sem aluno
-
+    // ── Função de escopo de filial (preservada do original) ───────────────
+    const pertenceAoEscopo = (alunoId) => {
+      if (!unidadesPermitidasSet) return true;
+      if (!alunoId) return true;
       let uid = alunoUnidadeMap.get(alunoId);
       if (!uid) {
-        const aluno = alunoDadosMap.get(alunoId);
-        if (aluno?.turmas?.unidadeid != null) {
-          uid = String(aluno.turmas.unidadeid);
-        }
+        const aluno = alunoMap.get(alunoId);
+        if (aluno?.turmas?.unidadeid != null) uid = String(aluno.turmas.unidadeid);
       }
-
-      if (!uid) return true; // Preserva registros legados sem unidade definida
+      if (!uid) return true;
       return unidadesPermitidasSet.has(uid);
     };
 
-    // 4. Filtrar parcelas pelo escopo do usuário
-    const parcelasFiltradas = (todasParcelas || []).filter(p => alunoPertenceAoEscopo(p.aluno_id));
+    // ── Aplicar filtro de escopo em todos os conjuntos ────────────────────
+    const parcelasDoMes    = (parcelasDoMesRaw   || []).filter((p) => pertenceAoEscopo(p.aluno_id));
+    const pagamentosDoMes  = (pagamentosDoMesRaw || []).filter((p) => pertenceAoEscopo(p.aluno_id));
+    const inadimplencia    = (inadimplenciaRaw   || []).filter((p) => pertenceAoEscopo(p.aluno_id));
+    const ordens           = (ordensRaw          || []).filter((o) => pertenceAoEscopo(o.aluno_id));
 
-    // 5. Filtrar ordens pelo escopo do usuário
-    const ordensFiltradas = (todasOrdens || []).filter(o => alunoPertenceAoEscopo(o.aluno_id));
+    // ── FASE 3: Parcelas dos carnês ativos (para carnesAVencer) ───────────
+    const carnesAtivosIds = ordens
+      .filter((o) => o.tipo === 'carne' && o.status === 'ativo')
+      .map((o) => o.id)
+      .slice(0, 300); // limite de segurança
 
-    // ── Métricas de Parcelas e Recebimento ──────────────────────────────────────
-    const hojeStr = new Date().toISOString().split('T')[0];
+    const carneParcelasMap = new Map();
 
-    // Parcelas pendentes
-    const parcelasPendentes = parcelasFiltradas.filter(p => p.status === 'pendente');
-    const alunosComPendencias = new Set(parcelasPendentes.map(p => p.aluno_id).filter(Boolean)).size;
-    const totalReceber = parcelasPendentes.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
+    if (carnesAtivosIds.length > 0) {
+      const { data: carneParcelasRaw } = await supabase
+        .from('financeiro_parcelas')
+        .select('id, ordem_pagamento_id, status, data_vencimento, valor')
+        .in('ordem_pagamento_id', carnesAtivosIds)
+        .neq('status', 'cancelado');
 
-    // Boletos vencidos (pendente e vencimento < hoje)
-    const parcelasVencidas = parcelasPendentes.filter(p => p.data_vencimento && p.data_vencimento < hojeStr);
-    const qtdBoletosVencidos = parcelasVencidas.length;
-    const valorVencido = parcelasVencidas.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
-
-    // Parcelas pagas
-    const parcelasPagas = parcelasFiltradas.filter(p => p.status === 'pago');
-    const totalRecebido = parcelasPagas.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
-
-    // Total gerado (todas as parcelas no escopo)
-    const totalGerado = parcelasFiltradas.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
-    const taxaRecebimento = totalGerado > 0 ? ((totalRecebido / totalGerado) * 100).toFixed(1) : 0;
-
-    // ── Métricas de Ordens e Carnês ───────────────────────────────────────────
-    const ordensSimples = ordensFiltradas.filter(o => o.tipo === 'ordem_simples');
-    const carnes = ordensFiltradas.filter(o => o.tipo === 'carne');
-
-    const totalOrdens = ordensSimples.length;
-    const valorTotalOrdens = ordensSimples.reduce((acc, o) => acc + (Number(o.valor_total) || 0), 0);
-
-    const totalCarnes = carnes.length;
-    const valorTotalCarnes = carnes.reduce((acc, c) => acc + (Number(c.valor_total) || 0), 0);
-
-    // ── Carnês a Vencer (carnês ativos com exatamente 1 parcela restante) ──────
-    const carnesAtivos = carnes.filter(c => c.status === 'ativo');
-    const parcelasPorOrdem = new Map();
-    for (const p of parcelasFiltradas) {
-      if (p.ordem_pagamento_id) {
-        if (!parcelasPorOrdem.has(p.ordem_pagamento_id)) {
-          parcelasPorOrdem.set(p.ordem_pagamento_id, []);
+      if (carneParcelasRaw) {
+        for (const p of carneParcelasRaw) {
+          if (!carneParcelasMap.has(p.ordem_pagamento_id)) {
+            carneParcelasMap.set(p.ordem_pagamento_id, []);
+          }
+          carneParcelasMap.get(p.ordem_pagamento_id).push(p);
         }
-        parcelasPorOrdem.get(p.ordem_pagamento_id).push(p);
       }
     }
 
-    const carnesAVencerList = [];
-    for (const c of carnesAtivos) {
-      const parcs = parcelasPorOrdem.get(c.id) || [];
-      const restantes = parcs.filter(p => p.status !== 'pago' && p.status !== 'cancelado');
-      if (restantes.length === 1) {
-        const unica = restantes[0];
-        const aluno = alunoDadosMap.get(c.aluno_id);
-        carnesAVencerList.push({
-          carne_id: c.id,
-          aluno_id: c.aluno_id,
-          aluno_nome: aluno?.nome || 'Sem nome',
-          aluno_matricula: aluno?.matricula || '',
-          curso: aluno?.cursos?.nome || '',
-          turma: aluno?.turmas?.nome || '',
-          valor_restante: Number(unica.valor) || 0,
-          data_vencimento: unica.data_vencimento,
-        });
-      }
-    }
+    // ══════════════════════════════════════════════════════════════════════
+    // BLOCO 1 — MOVIMENTAÇÃO DO PERÍODO
+    // Critério temporal: data_vencimento (prevista/aVencer/emAtraso)
+    //                    data_pagamento  (recebida)
+    // ══════════════════════════════════════════════════════════════════════
 
-    // ── Alunos em Atraso (detalhamento de inadimplentes) ───────────────────────
-    const parcelasAtrasadas = parcelasFiltradas.filter(p => {
-      return p.status === 'vencido' || (p.status === 'pendente' && p.data_vencimento && p.data_vencimento < hojeStr);
-    });
+    // Receita prevista: vencimento no período, não cancelada
+    const receitaPrevista = parcelasDoMes
+      .reduce((acc, p) => acc + (Number(p.valor_final ?? p.valor) || 0), 0);
+
+    // Receita recebida: pagamentos efetivos no período pela data_pagamento
+    const receitaRecebida = pagamentosDoMes
+      .reduce((acc, p) => acc + (Number(p.valor_pago ?? p.valor_final ?? p.valor) || 0), 0);
+
+    // A vencer: vencimento no período >= hoje, pendente
+    const parcelasAVencer = parcelasDoMes.filter(
+      (p) => p.status === 'pendente' && p.data_vencimento >= hojeStr
+    );
+    const valorAVencer = parcelasAVencer
+      .reduce((acc, p) => acc + (Number(p.valor_final ?? p.valor) || 0), 0);
+
+    // Em atraso DO PERÍODO: vencimento no período < hoje, não liquidada
+    const parcelasEmAtrasoPeriodo = parcelasDoMes.filter(
+      (p) => (p.status === 'pendente' || p.status === 'vencido') && p.data_vencimento < hojeStr
+    );
+    const valorEmAtrasoPeriodo = parcelasEmAtrasoPeriodo
+      .reduce((acc, p) => acc + (Number(p.valor_final ?? p.valor) || 0), 0);
+
+    // Taxa de recebimento (null se prevista = 0)
+    const taxaRecebimento = receitaPrevista > 0
+      ? parseFloat(((receitaRecebida / receitaPrevista) * 100).toFixed(1))
+      : null;
+
+    // Lista detalhada de em atraso do período (para modal)
+    const emAtrasoPeriodoMap = {};
+    for (const p of parcelasEmAtrasoPeriodo) {
+      if (!p.aluno_id) continue;
+      const aluno = alunoMap.get(p.aluno_id);
+      if (!aluno) continue;
+      if (!emAtrasoPeriodoMap[aluno.id]) {
+        emAtrasoPeriodoMap[aluno.id] = {
+          aluno_id: aluno.id,
+          nome: aluno.nome,
+          matricula: aluno.matricula || '',
+          curso: aluno.cursos?.nome || '',
+          turma: aluno.turmas?.nome || '',
+          valor_em_atraso: 0,
+          qtd_parcelas_atrasadas: 0,
+        };
+      }
+      emAtrasoPeriodoMap[aluno.id].valor_em_atraso += Number(p.valor_final ?? p.valor) || 0;
+      emAtrasoPeriodoMap[aluno.id].qtd_parcelas_atrasadas += 1;
+    }
+    const emAtrasoPeriodoList = Object.values(emAtrasoPeriodoMap)
+      .sort((a, b) => b.valor_em_atraso - a.valor_em_atraso);
+
+    // ══════════════════════════════════════════════════════════════════════
+    // BLOCO 2 — INADIMPLÊNCIA ACUMULADA (global — sem filtro de período)
+    // ══════════════════════════════════════════════════════════════════════
+
+    const valorInadimplenciaTotal = inadimplencia
+      .reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
 
     const inadimplentesMap = {};
-    for (const p of parcelasAtrasadas) {
+    for (const p of inadimplencia) {
       if (!p.aluno_id) continue;
-      const aluno = alunoDadosMap.get(p.aluno_id);
+      const aluno = alunoMap.get(p.aluno_id);
       if (!aluno) continue;
-
       if (!inadimplentesMap[aluno.id]) {
         inadimplentesMap[aluno.id] = {
           aluno_id: aluno.id,
@@ -250,50 +370,130 @@ export default async function handler(req, res) {
       inadimplentesMap[aluno.id].valor_em_atraso += Number(p.valor) || 0;
       inadimplentesMap[aluno.id].qtd_parcelas_atrasadas += 1;
     }
+    const inadimplentesList = Object.values(inadimplentesMap)
+      .sort((a, b) => b.valor_em_atraso - a.valor_em_atraso);
 
-    const inadimplentesList = Object.values(inadimplentesMap).sort((a, b) => b.valor_em_atraso - a.valor_em_atraso);
+    // ══════════════════════════════════════════════════════════════════════
+    // BLOCO 3 — CONTROLE DE DOCUMENTOS (global)
+    // ══════════════════════════════════════════════════════════════════════
 
-    // ── Montar resposta mantendo estritamente o contrato atual ────────────────
-    const dados = {
-      // EDUCACIONAL
-      totalAlunosComPendencias: alunosComPendencias,
-      totalAlunosAtivos: 0, // TODO: contar alunos com statusmatricula = ATIVO
-      
-      // FINANCEIRO
-      totalAReceber: totalReceber,
-      boletosVencidos: qtdBoletosVencidos,
-      valorVencido: valorVencido,
-      
-      // ORDENS E CARNÊS
-      totalOrdens: totalOrdens,
-      valorTotalOrdens: valorTotalOrdens,
-      totalCarnes: totalCarnes,
-      valorTotalCarnes: valorTotalCarnes,
-      
-      // RECEBIMENTO
-      totalRecebido: totalRecebido,
-      taxaRecebimento: parseFloat(taxaRecebimento),
-      totalGerado: totalGerado,
-      
-      // NOVAS MÉTRICAS FASE 2A
-      carnesAVencerCount: carnesAVencerList.length,
-      carnesAVencerList: carnesAVencerList,
-      alunosEmAtrasoList: inadimplentesList,
-      
-      // COMPATIBILIDADE COM INTERFACE ANTERIOR
-      faturasPendentes: alunosComPendencias,
-      receita30dias: totalReceber,
-      mrr: totalReceber,
-      arpu: alunosComPendencias > 0 ? (totalReceber / alunosComPendencias).toFixed(2) : 0,
-    };
+    const ordensSimples = ordens.filter((o) => o.tipo === 'ordem_simples');
+    const carnes        = ordens.filter((o) => o.tipo === 'carne');
 
-    return res.status(200).json(withLowercaseKeys(dados));
+    const totalOrdens       = ordensSimples.length;
+    const valorTotalOrdens  = ordensSimples.reduce((acc, o) => acc + (Number(o.valor_total) || 0), 0);
+    const totalCarnes       = carnes.length;
+    const carnesAtivos      = carnes.filter((c) => c.status === 'ativo').length;
+    const valorTotalCarnes  = carnes.reduce((acc, c) => acc + (Number(c.valor_total) || 0), 0);
+
+    // Carnês a vencer: carnê ativo com exatamente 1 parcela restante
+    const carnesAVencerList = [];
+    for (const carne of carnes.filter((c) => c.status === 'ativo')) {
+      const parcelas  = carneParcelasMap.get(carne.id) || [];
+      const restantes = parcelas.filter((p) => p.status !== 'pago' && p.status !== 'cancelado');
+      if (restantes.length === 1) {
+        const ultima = restantes[0];
+        const aluno  = alunoMap.get(carne.aluno_id);
+        carnesAVencerList.push({
+          carne_id:        carne.id,
+          aluno_id:        carne.aluno_id,
+          aluno_nome:      aluno?.nome      || 'Sem nome',
+          aluno_matricula: aluno?.matricula || '',
+          curso:           aluno?.cursos?.nome || '',
+          turma:           aluno?.turmas?.nome || '',
+          valor_restante:  Number(ultima.valor) || 0,
+          data_vencimento: ultima.data_vencimento,
+        });
+      }
+    }
+
+    // ── Montar resposta ───────────────────────────────────────────────────
+
+    const pad = (n) => String(n).padStart(2, '0');
+    let labelPeriodo = '';
+    if (periodo.tipo === 'mensal') {
+      const MESES = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho',
+                     'Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+      labelPeriodo = `${MESES[periodo.mes - 1]} ${periodo.ano}`;
+    } else {
+      const fmt = (iso) => iso.split('-').reverse().join('/');
+      labelPeriodo = `${fmt(periodoInicio)} a ${fmt(periodoFim)}`;
+    }
+
+    return res.status(200).json({
+      // ── Metadados ────────────────────────────────────────────────────
+      _meta: {
+        periodoInicio,
+        periodoFim,
+        hojeStr,
+        tipoPeriodo,
+        tipoPeriodoInput: periodo.tipo,
+        labelPeriodo,
+      },
+
+      // ── Bloco 1: Movimentação do Período ─────────────────────────────
+      periodo: {
+        receitaPrevista,
+        receitaRecebida,
+        valorAVencer,
+        valorEmAtraso: valorEmAtrasoPeriodo,
+        qtdAVencer:    parcelasAVencer.length,
+        qtdEmAtraso:   parcelasEmAtrasoPeriodo.length,
+        qtdParcelas:   parcelasDoMes.length,
+        taxaRecebimento,
+        emAtrasoPeriodoList,
+      },
+
+      // ── Bloco 2: Inadimplência Acumulada ─────────────────────────────
+      inadimplencia: {
+        valorTotal:  valorInadimplenciaTotal,
+        qtdParcelas: inadimplencia.length,
+        qtdAlunos:   inadimplentesList.length,
+        lista:       inadimplentesList,
+      },
+
+      // ── Bloco 3: Controle de Documentos ──────────────────────────────
+      documentos: {
+        carnesAtivos,
+        totalCarnes,
+        valorTotalCarnes,
+        totalOrdens,
+        valorTotalOrdens,
+        carnesAVencer:     carnesAVencerList.length,
+        carnesAVencerList,
+      },
+
+      // ── Educacional ───────────────────────────────────────────────────
+      totalAlunosAtivos,
+
+      // ── Compatibilidade legada (mapeado para novos valores) ───────────
+      totalAlunosComPendencias: inadimplentesList.length,
+      totalAReceber:            valorAVencer + valorEmAtrasoPeriodo,
+      boletosVencidos:          parcelasEmAtrasoPeriodo.length,
+      valorVencido:             valorEmAtrasoPeriodo,
+      totalOrdens,
+      valorTotalOrdens,
+      totalCarnes,
+      valorTotalCarnes,
+      totalRecebido:            receitaRecebida,
+      taxaRecebimento:          taxaRecebimento ?? 0,
+      totalGerado:              receitaPrevista,
+      carnesAVencerCount:       carnesAVencerList.length,
+      carnesAVencerList,
+      alunosEmAtrasoList:       inadimplentesList,
+      faturasPendentes:         inadimplentesList.length,
+      receita30dias:            receitaRecebida,
+      mrr:                      receitaRecebida,
+      arpu: inadimplentesList.length > 0
+        ? parseFloat((receitaRecebida / inadimplentesList.length).toFixed(2))
+        : 0,
+    });
+
   } catch (error) {
-    console.error('Erro ao calcular dashboard:', error);
-    return res.status(500).json({ 
+    console.error('[admin-financeiro/dashboard] Erro:', error);
+    return res.status(500).json({
       message: 'Erro ao calcular dashboard',
-      error: error.message,
+      error:   error.message,
     });
   }
 }
-
