@@ -123,8 +123,8 @@ export default function ModalFrequenciaMensal({ isOpen, onClose, turma }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-      <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[92vh] overflow-hidden animate-in fade-in-50 duration-200">
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 print:static print:inset-auto print:overflow-visible print:bg-white print:p-0 print:block">
+      <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[92vh] overflow-hidden animate-in fade-in-50 duration-200 print:max-h-none print:overflow-visible print:shadow-none print:border-0 print:rounded-none print:block">
         
         {/* Topo do Modal */}
         <div className="bg-gradient-to-r from-teal-700 via-teal-800 to-slate-800 px-6 py-4 flex items-center justify-between text-white shrink-0">
@@ -181,7 +181,7 @@ export default function ModalFrequenciaMensal({ isOpen, onClose, turma }) {
         </div>
 
         {/* Corpo do Modal */}
-        <div className="flex-1 overflow-y-auto p-5 sm:p-6 bg-slate-50">
+        <div className="flex-1 overflow-y-auto p-5 sm:p-6 bg-slate-50 print:overflow-visible print:p-0 print:bg-white">
           {loadingDados ? (
             <div className="py-20 text-center">
               <div className="inline-block animate-spin text-3xl mb-3 text-teal-600">⏳</div>
@@ -392,11 +392,11 @@ export default function ModalFrequenciaMensal({ isOpen, onClose, turma }) {
               </div>
 
               {/* Área Imprimível (A4 Paisagem: largura útil de 273mm após margens de 12mm) */}
-              <div className="overflow-x-auto pb-6">
+              <div className="overflow-x-auto pb-6 print:overflow-visible print:pb-0">
                 <div
                   ref={printAreaRef}
                   className="bg-white mx-auto shadow-md border border-slate-300 print:shadow-none print:border-0 print:m-0"
-                  style={{ width: '273mm', minHeight: '180mm', height: '180mm', maxHeight: '180mm', boxSizing: 'border-box' }}
+                  style={{ width: '273mm', minHeight: '180mm', boxSizing: 'border-box' }}
                 >
                   <style orientation="landscape">{`
                     @media print {
